@@ -34,7 +34,9 @@ const COL = {
 
 let monthlyChart = null;
 let topSisaChart = null;
+let compareCharts = [];
 let allProjects = [];
+let selectedIds = new Set();
 
 function parseNumber(raw) {
   if (raw === undefined || raw === null) return 0;
@@ -183,6 +185,199 @@ function renderTopSisaChart(projects) {
   });
 }
 
+// =====================================================================
+// Grouping: BPO UIP > BPO Kinerja > Nama Proyek (sub-item PRK/Uraian
+// Pekerjaan digabung di bawah Nama Proyek yang sama, mis. EPC Section 1/2/3).
+// =====================================================================
+let expandedGroups = new Set();
+let knownTopGroupKeys = new Set();
+
+function groupBy(list, key) {
+  const map = new Map();
+  list.forEach((item) => {
+    const k = item[key] || "";
+    if (!map.has(k)) map.set(k, []);
+    map.get(k).push(item);
+  });
+  return map;
+}
+
+function aggregateProjects(projects) {
+  const sum = (key) => projects.reduce((acc, p) => acc + p[key], 0);
+  const ai = sum("ai2026");
+  const aki = sum("kebutuhanAki2026");
+  const realisasi = sum("totalRealisasi");
+  const sisa = sum("sisaAki");
+  return { ai, aki, realisasi, sisa, progress: aki > 0 ? (realisasi / aki) * 100 : 0 };
+}
+
+function sortProjectsByMode(list, mode) {
+  const arr = [...list];
+  if (mode === "sisa_desc") return arr.sort((a, b) => b.sisaAki - a.sisaAki);
+  if (mode === "progress_desc") return arr.sort((a, b) => b.progressPersen - a.progressPersen);
+  if (mode === "progress_asc") return arr.sort((a, b) => a.progressPersen - b.progressPersen);
+  return arr.sort((a, b) => Number(a.no) - Number(b.no));
+}
+
+function ensureDefaultExpanded(projects) {
+  groupBy(projects, "bpoUip").forEach((uipList, uip) => {
+    const uipKey = `L1:${uip}`;
+    if (!knownTopGroupKeys.has(uipKey)) {
+      knownTopGroupKeys.add(uipKey);
+      expandedGroups.add(uipKey);
+    }
+    groupBy(uipList, "bpoKinerja").forEach((_, kinerja) => {
+      const kinerjaKey = `L2:${uip}||${kinerja}`;
+      if (!knownTopGroupKeys.has(kinerjaKey)) {
+        knownTopGroupKeys.add(kinerjaKey);
+        expandedGroups.add(kinerjaKey);
+      }
+    });
+  });
+}
+
+function buildRenderRows(projects, sortMode, forceExpand) {
+  const rows = [];
+  const byUip = groupBy(projects, "bpoUip");
+  const uipKeys = [...byUip.keys()].sort((a, b) => a.localeCompare(b));
+
+  uipKeys.forEach((uip) => {
+    const uipProjects = byUip.get(uip);
+    const uipKey = `L1:${uip}`;
+    const uipExpanded = forceExpand || expandedGroups.has(uipKey);
+    rows.push({ type: "group", level: 1, key: uipKey, label: uip || "(Tanpa BPO UIP)", agg: aggregateProjects(uipProjects), expanded: uipExpanded });
+    if (!uipExpanded) return;
+
+    const byKinerja = groupBy(uipProjects, "bpoKinerja");
+    const kinerjaKeys = [...byKinerja.keys()].sort((a, b) => a.localeCompare(b));
+
+    kinerjaKeys.forEach((kinerja) => {
+      const kinerjaProjects = byKinerja.get(kinerja);
+      const kinerjaKey = `L2:${uip}||${kinerja}`;
+      const kinerjaExpanded = forceExpand || expandedGroups.has(kinerjaKey);
+      rows.push({ type: "group", level: 2, key: kinerjaKey, label: kinerja || "(Tanpa BPO Kinerja)", agg: aggregateProjects(kinerjaProjects), expanded: kinerjaExpanded });
+      if (!kinerjaExpanded) return;
+
+      const byProyek = groupBy(kinerjaProjects, "namaProyek");
+      let proyekEntries = [...byProyek.entries()].map(([name, list]) => ({ name, list, agg: aggregateProjects(list) }));
+
+      if (sortMode === "sisa_desc") proyekEntries.sort((a, b) => b.agg.sisa - a.agg.sisa);
+      else if (sortMode === "progress_desc") proyekEntries.sort((a, b) => b.agg.progress - a.agg.progress);
+      else if (sortMode === "progress_asc") proyekEntries.sort((a, b) => a.agg.progress - b.agg.progress);
+      else proyekEntries.sort((a, b) => Math.min(...a.list.map((p) => Number(p.no))) - Math.min(...b.list.map((p) => Number(p.no))));
+
+      proyekEntries.forEach(({ name, list, agg }) => {
+        if (list.length === 1) {
+          rows.push({ type: "project", level: 3, project: list[0] });
+          return;
+        }
+        const proyekKey = `L3:${uip}||${kinerja}||${name}`;
+        const proyekExpanded = forceExpand || expandedGroups.has(proyekKey);
+        rows.push({ type: "group", level: 3, key: proyekKey, label: name || "(Tanpa Nama Proyek)", agg, count: list.length, expanded: proyekExpanded });
+        if (!proyekExpanded) return;
+        sortProjectsByMode(list, sortMode).forEach((p) => rows.push({ type: "project", level: 4, project: p }));
+      });
+    });
+  });
+
+  return rows;
+}
+
+function buildGroupRow(r) {
+  const tr = document.createElement("tr");
+  tr.className = `group-row group-level-${r.level}`;
+  tr.dataset.groupKey = r.key;
+  const indent = (r.level - 1) * 20;
+  tr.innerHTML = `
+    <td class="expand-toggle">${r.expanded ? "▾" : "▸"}</td>
+    <td colspan="2" class="col-left">
+      <div class="project-name" style="padding-left:${indent}px">
+        <b>${r.label}</b>
+        ${r.count ? `<span class="badge-count">${r.count} item</span>` : ""}
+      </div>
+    </td>
+    <td>${formatIDR(r.agg.ai)}</td>
+    <td>${formatIDR(r.agg.aki)}</td>
+    <td>${formatIDR(r.agg.realisasi)}</td>
+    <td>${formatIDR(r.agg.sisa)}</td>
+    <td>
+      <div class="progress-cell">
+        <div class="progress-track"><div class="progress-fill" style="width:${Math.min(r.agg.progress, 100)}%"></div></div>
+        <span class="progress-label">${formatPercent(r.agg.progress)}</span>
+      </div>
+    </td>
+  `;
+  return tr;
+}
+
+function updateSelectionUI() {
+  document.getElementById("selectedCount").textContent = selectedIds.size;
+  document.getElementById("clearSelectionBtn").disabled = selectedIds.size === 0;
+}
+
+function aggregateMonths(projects) {
+  return MONTHS.map((label, i) => ({
+    label,
+    plan: projects.reduce((acc, p) => acc + p.months[i].plan, 0),
+    real: projects.reduce((acc, p) => acc + p.months[i].real, 0),
+  }));
+}
+
+function renderCompareChart() {
+  updateSelectionUI();
+
+  const container = document.getElementById("compareCharts");
+  const emptyMsg = document.getElementById("compareEmptyMsg");
+  const selected = allProjects.filter((p) => selectedIds.has(String(p.idx)));
+
+  compareCharts.forEach((c) => c.destroy());
+  compareCharts = [];
+  container.innerHTML = "";
+
+  if (!selected.length) {
+    container.classList.add("hidden");
+    emptyMsg.classList.remove("hidden");
+    return;
+  }
+
+  container.classList.remove("hidden");
+  emptyMsg.classList.add("hidden");
+
+  const groups = groupBy(selected, "namaProyek");
+
+  [...groups.entries()].forEach(([namaProyek, projects], i) => {
+    const months = aggregateMonths(projects);
+
+    const box = document.createElement("div");
+    box.className = "compare-chart-box";
+    box.innerHTML = `<h3>${namaProyek || "(Tanpa Nama Proyek)"}</h3><canvas></canvas>`;
+    container.appendChild(box);
+
+    const chart = new Chart(box.querySelector("canvas").getContext("2d"), {
+      type: "bar",
+      data: {
+        labels: MONTHS,
+        datasets: [
+          { label: "Plan", data: months.map((m) => m.plan), backgroundColor: "#4f8cff" },
+          { label: "Realisasi", data: months.map((m) => m.real), backgroundColor: "#6dd39a" },
+        ],
+      },
+      options: {
+        responsive: true,
+        plugins: { legend: { labels: { color: "#e8ecf6", font: { size: 10 } } } },
+        scales: {
+          x: { ticks: { color: "#9aa6c3", font: { size: 10 } }, grid: { color: "#2a3757" } },
+          y: {
+            ticks: { color: "#9aa6c3", callback: (v) => (v / 1e6).toFixed(0) + "jt" },
+            grid: { color: "#2a3757" },
+          },
+        },
+      },
+    });
+    compareCharts.push(chart);
+  });
+}
+
 function buildDetailRow(p) {
   const tr = document.createElement("tr");
   tr.className = "detail-row";
@@ -214,6 +409,39 @@ function buildDetailRow(p) {
   return tr;
 }
 
+function buildProjectRow(p, level) {
+  const tr = document.createElement("tr");
+  tr.className = "project-row";
+  tr.dataset.idx = p.idx;
+  const indent = (level - 1) * 20;
+  const label = level === 4 ? p.uraianPekerjaan || p.namaProyek : p.namaProyek;
+  const checked = selectedIds.has(String(p.idx)) ? "checked" : "";
+  tr.innerHTML = `
+    <td class="expand-toggle">
+      <input type="checkbox" class="row-checkbox" data-idx="${p.idx}" ${checked}>
+      <span class="arrow-icon">▸</span>
+    </td>
+    <td>${p.no}</td>
+    <td class="col-left">
+      <div class="project-name" style="padding-left:${indent}px">
+        <span>${label}</span>
+        ${p.keterangan === "UM" ? '<span class="badge-um">UM</span>' : ""}
+      </div>
+    </td>
+    <td>${formatIDR(p.ai2026)}</td>
+    <td>${formatIDR(p.kebutuhanAki2026)}</td>
+    <td>${formatIDR(p.totalRealisasi)}</td>
+    <td>${formatIDR(p.sisaAki)}</td>
+    <td>
+      <div class="progress-cell">
+        <div class="progress-track"><div class="progress-fill" style="width:${Math.min(p.progressPersen, 100)}%"></div></div>
+        <span class="progress-label">${formatPercent(p.progressPersen)}</span>
+      </div>
+    </td>
+  `;
+  return tr;
+}
+
 function renderTable(projects) {
   const tbody = document.getElementById("tableBody");
   tbody.innerHTML = "";
@@ -224,40 +452,21 @@ function renderTable(projects) {
     return;
   }
 
-  projects.forEach((p) => {
-    const tr = document.createElement("tr");
-    tr.className = "project-row";
-    tr.dataset.idx = p.idx;
-    tr.innerHTML = `
-      <td class="expand-toggle">▸</td>
-      <td>${p.no}</td>
-      <td class="col-left">
-        <div class="project-name">
-          <span>${p.namaProyek}</span>
-          ${p.keterangan === "UM" ? '<span class="badge-um">UM</span>' : ""}
-        </div>
-      </td>
-      <td>${formatIDR(p.ai2026)}</td>
-      <td>${formatIDR(p.kebutuhanAki2026)}</td>
-      <td>${formatIDR(p.totalRealisasi)}</td>
-      <td>${formatIDR(p.sisaAki)}</td>
-      <td>
-        <div class="progress-cell">
-          <div class="progress-track"><div class="progress-fill" style="width:${Math.min(p.progressPersen, 100)}%"></div></div>
-          <span class="progress-label">${formatPercent(p.progressPersen)}</span>
-        </div>
-      </td>
-    `;
-    tbody.appendChild(tr);
+  const search = document.getElementById("searchInput").value.trim();
+  const status = document.getElementById("statusFilter").value;
+  const forceExpand = Boolean(search) || status !== "all";
+  const sortMode = document.getElementById("sortSelect").value;
+
+  buildRenderRows(projects, sortMode, forceExpand).forEach((r) => {
+    tbody.appendChild(r.type === "group" ? buildGroupRow(r) : buildProjectRow(r.project, r.level));
   });
 }
 
-function getFilteredSortedProjects() {
+function getFilteredProjects() {
   const search = document.getElementById("searchInput").value.trim().toLowerCase();
   const status = document.getElementById("statusFilter").value;
-  const sort = document.getElementById("sortSelect").value;
 
-  let result = allProjects.filter((p) => {
+  return allProjects.filter((p) => {
     if (search) {
       const haystack = `${p.namaProyek} ${p.prk} ${p.uraianPekerjaan}`.toLowerCase();
       if (!haystack.includes(search)) return false;
@@ -267,17 +476,10 @@ function getFilteredSortedProjects() {
     if (status === "flagged" && p.keterangan !== "UM") return false;
     return true;
   });
-
-  if (sort === "sisa_desc") result = result.sort((a, b) => b.sisaAki - a.sisaAki);
-  else if (sort === "progress_desc") result = result.sort((a, b) => b.progressPersen - a.progressPersen);
-  else if (sort === "progress_asc") result = result.sort((a, b) => a.progressPersen - b.progressPersen);
-  else result = result.sort((a, b) => Number(a.no) - Number(b.no));
-
-  return result;
 }
 
 function applyFilters() {
-  renderTable(getFilteredSortedProjects());
+  renderTable(getFilteredProjects());
 }
 
 function loadData() {
@@ -314,12 +516,14 @@ function loadData() {
       }
 
       allProjects = dataRows.map(rowToProject);
+      ensureDefaultExpanded(allProjects);
 
       showStatus("", false);
       renderCards(allProjects);
       renderMonthlyChart(allProjects);
       renderTopSisaChart(allProjects);
       applyFilters();
+      renderCompareChart();
       setLastUpdated();
     },
     error: (err) => {
@@ -340,6 +544,23 @@ document.getElementById("statusFilter").addEventListener("change", applyFilters)
 document.getElementById("sortSelect").addEventListener("change", applyFilters);
 
 document.getElementById("tableBody").addEventListener("click", (e) => {
+  if (e.target.matches(".row-checkbox")) {
+    const idx = e.target.dataset.idx;
+    if (e.target.checked) selectedIds.add(idx);
+    else selectedIds.delete(idx);
+    renderCompareChart();
+    return;
+  }
+
+  const groupRow = e.target.closest("tr.group-row");
+  if (groupRow) {
+    const key = groupRow.dataset.groupKey;
+    if (expandedGroups.has(key)) expandedGroups.delete(key);
+    else expandedGroups.add(key);
+    applyFilters();
+    return;
+  }
+
   const row = e.target.closest("tr.project-row");
   if (!row) return;
   const idx = row.dataset.idx;
@@ -347,17 +568,23 @@ document.getElementById("tableBody").addEventListener("click", (e) => {
 
   if (existingDetail) {
     existingDetail.remove();
-    row.querySelector(".expand-toggle").textContent = "▸";
+    row.querySelector(".arrow-icon").textContent = "▸";
     return;
   }
 
   document.querySelectorAll("tr.detail-row").forEach((el) => el.remove());
-  document.querySelectorAll(".expand-toggle").forEach((el) => (el.textContent = "▸"));
+  document.querySelectorAll(".arrow-icon").forEach((el) => (el.textContent = "▸"));
 
   const project = allProjects.find((p) => String(p.idx) === idx);
   if (!project) return;
-  row.querySelector(".expand-toggle").textContent = "▾";
+  row.querySelector(".arrow-icon").textContent = "▾";
   row.after(buildDetailRow(project));
+});
+
+document.getElementById("clearSelectionBtn").addEventListener("click", () => {
+  selectedIds.clear();
+  applyFilters();
+  renderCompareChart();
 });
 
 document.getElementById("refreshIntervalLabel").textContent = CONFIG.REFRESH_INTERVAL_SECONDS;
