@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Dashboard Progress AKI</title>
+<title>Dashboard Progress Proyek Jaringan</title>
 <link rel="stylesheet" href="style.css">
 <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
@@ -11,8 +11,8 @@
 <body>
   <header class="topbar">
     <div>
-      <h1>Dashboard Progress AKI</h1>
-      <p class="subtitle">Realisasi vs Target — data ditarik langsung dari Google Sheets</p>
+      <h1>Dashboard Progress Proyek Jaringan</h1>
+      <p class="subtitle">Plan vs Realisasi AKI 2026 — data ditarik langsung dari Google Sheets</p>
     </div>
     <div class="topbar-actions">
       <span id="lastUpdated" class="last-updated">Belum dimuat</span>
@@ -25,58 +25,73 @@
 
     <section class="cards" id="summaryCards">
       <div class="card">
-        <span class="card-label">Total SKAI AKI</span>
-        <span class="card-value" id="cardSkai">-</span>
+        <span class="card-label">Total AI 2026</span>
+        <span class="card-value" id="cardAI">-</span>
       </div>
       <div class="card">
-        <span class="card-label">Realisasi Akumulatif</span>
+        <span class="card-label">Kebutuhan AKI 2026</span>
+        <span class="card-value" id="cardAKI">-</span>
+      </div>
+      <div class="card">
+        <span class="card-label">Total Realisasi</span>
         <span class="card-value" id="cardRealisasi">-</span>
-      </div>
-      <div class="card">
-        <span class="card-label">Sisa AKI</span>
-        <span class="card-value" id="cardSisa">-</span>
       </div>
       <div class="card card-highlight">
         <span class="card-label">Progress Keseluruhan</span>
         <span class="card-value" id="cardProgress">-</span>
       </div>
+      <div class="card">
+        <span class="card-label">Proyek Berjalan</span>
+        <span class="card-value" id="cardActive">-</span>
+      </div>
     </section>
 
     <section class="charts">
       <div class="chart-box">
-        <h2>Target vs Realisasi per Bulan</h2>
+        <h2>Plan vs Realisasi per Bulan (semua proyek)</h2>
         <canvas id="chartMonthly"></canvas>
       </div>
       <div class="chart-box">
-        <h2>Progress per Bidang</h2>
-        <canvas id="chartProgress"></canvas>
+        <h2>Top 8 Proyek — Sisa AKI Terbesar</h2>
+        <canvas id="chartTopSisa"></canvas>
       </div>
     </section>
 
     <section class="table-wrap">
-      <h2>Detail per Pekerjaan</h2>
+      <div class="table-toolbar">
+        <h2>Detail per Proyek</h2>
+        <div class="toolbar-controls">
+          <input id="searchInput" class="search-input" type="text" placeholder="Cari nama proyek / PRK / pekerjaan...">
+          <select id="statusFilter" class="select-input">
+            <option value="all">Semua status</option>
+            <option value="progress">Sudah ada realisasi</option>
+            <option value="none">Belum ada realisasi</option>
+            <option value="flagged">Ditandai (UM)</option>
+          </select>
+          <select id="sortSelect" class="select-input">
+            <option value="no">Urutkan: No</option>
+            <option value="sisa_desc">Sisa AKI (terbesar)</option>
+            <option value="progress_desc">Progress (tertinggi)</option>
+            <option value="progress_asc">Progress (terendah)</option>
+          </select>
+        </div>
+      </div>
+      <p class="result-count" id="resultCount"></p>
       <table id="dataTable">
         <thead>
           <tr>
-            <th rowspan="2">No</th>
-            <th rowspan="2">Pekerjaan</th>
-            <th rowspan="2">SKAI Tahun<br>AKI</th>
-            <th rowspan="2">WF</th>
-            <th colspan="2" id="thOct">Bulan 1</th>
-            <th colspan="2" id="thNov">Bulan 2</th>
-            <th colspan="2" id="thDec">Bulan 3</th>
-            <th rowspan="2">Realisasi<br>Akumulatif</th>
-            <th rowspan="2">Sisa AKI</th>
-            <th rowspan="2">Progress</th>
-          </tr>
-          <tr>
-            <th>Target</th><th>Realisasi</th>
-            <th>Target</th><th>Realisasi</th>
-            <th>Target</th><th>Realisasi</th>
+            <th></th>
+            <th>No</th>
+            <th class="col-left">Nama Proyek</th>
+            <th>AI 2026</th>
+            <th>Kebutuhan AKI 2026</th>
+            <th>Total Realisasi</th>
+            <th>Sisa AKI</th>
+            <th>Progress</th>
           </tr>
         </thead>
         <tbody id="tableBody">
-          <tr><td colspan="12" class="empty-row">Belum ada data. Sambungkan Google Sheets di app.js.</td></tr>
+          <tr><td colspan="8" class="empty-row">Belum ada data. Sambungkan Google Sheets di config.js.</td></tr>
         </tbody>
       </table>
     </section>
@@ -86,6 +101,7 @@
     <p>Auto-refresh tiap <span id="refreshIntervalLabel"></span> detik.</p>
   </footer>
 
+  <script src="config.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

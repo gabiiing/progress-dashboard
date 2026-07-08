@@ -1,30 +1,40 @@
 // =====================================================================
-// KONFIGURASI — edit bagian ini sesuai Google Sheets kamu.
+// KONFIGURASI dibaca dari config.js (tidak ikut ke git — lihat config.example.js)
 // =====================================================================
-const CONFIG = {
-  // Ambil dari: Google Sheets > File > Share > Publish to web > pilih
-  // sheet yang benar > format "Comma-separated values (.csv)" > Publish.
-  // Contoh: "https://docs.google.com/spreadsheets/d/e/2PACX-xxxx/pub?output=csv"
+const DEFAULT_CONFIG = {
   SHEET_CSV_URL: "PASTE_PUBLISHED_CSV_URL_HERE",
-
-  // Seberapa sering dashboard narik ulang data (detik).
   REFRESH_INTERVAL_SECONDS: 30,
+};
+const CONFIG = Object.assign({}, DEFAULT_CONFIG, window.DASHBOARD_CONFIG || {});
 
-  // Label 3 kolom bulan di tabel & chart. Ganti sesuai isi sheet kamu.
-  MONTH_LABELS: ["Bulan 1", "Bulan 2", "Bulan 3"],
+// =====================================================================
+// Peta kolom CSV (berbasis POSISI, bukan nama header).
+// Sheet sumber punya cacat header: kolom index 10 & 11 sama-sama
+// tertulis "Real Feb" padahal posisinya adalah Plan Feb & Real Feb.
+// Karena itu parsing dilakukan by-index, bukan by-header-name.
+// =====================================================================
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Des"];
+
+const COL = {
+  NO: 0,
+  BPO_UIP: 1,
+  BPO_KINERJA: 2,
+  PRK: 3,
+  NAMA_PROYEK: 4,
+  URAIAN_PEKERJAAN: 5,
+  AI_2026: 6,
+  KEBUTUHAN_AKI_2026: 7,
+  MONTH_START: 8, // Plan Jan; setiap bulan = 2 kolom (Plan, Real)
+  TOTAL_TARGET: 32,
+  TOTAL_REALISASI: 33,
+  PROGRESS_PERSEN: 34,
+  SISA_AKI: 35,
+  KETERANGAN: 37,
 };
 
-// =====================================================================
-// Kolom CSV yang diharapkan (lihat data-template.csv):
-// No, Pekerjaan, SKAI_AKI, WF_Persen,
-// Bulan1_Target, Bulan1_Realisasi, Bulan2_Target, Bulan2_Realisasi,
-// Bulan3_Target, Bulan3_Realisasi, Realisasi_Akumulatif, Sisa_AKI, Progress_Persen
-// Baris dengan Pekerjaan = "Total" akan dirender sebagai baris total.
-// =====================================================================
-
 let monthlyChart = null;
-let progressChart = null;
-let refreshTimer = null;
+let topSisaChart = null;
+let allProjects = [];
 
 function parseNumber(raw) {
   if (raw === undefined || raw === null) return 0;
@@ -64,10 +74,30 @@ function formatPercent(n) {
   return n.toFixed(2).replace(".", ",") + "%";
 }
 
-function isTotalRow(row) {
-  const pekerjaan = (row.Pekerjaan || "").trim().toLowerCase();
-  const no = (row.No || "").trim().toLowerCase();
-  return pekerjaan === "total" || no === "total";
+function rowToProject(row, index) {
+  const months = MONTHS.map((label, i) => ({
+    label,
+    plan: parseNumber(row[COL.MONTH_START + i * 2]),
+    real: parseNumber(row[COL.MONTH_START + i * 2 + 1]),
+  }));
+
+  return {
+    idx: index,
+    no: row[COL.NO] || "",
+    bpoUip: row[COL.BPO_UIP] || "",
+    bpoKinerja: row[COL.BPO_KINERJA] || "",
+    prk: row[COL.PRK] || "",
+    namaProyek: row[COL.NAMA_PROYEK] || "",
+    uraianPekerjaan: row[COL.URAIAN_PEKERJAAN] || "",
+    ai2026: parseNumber(row[COL.AI_2026]),
+    kebutuhanAki2026: parseNumber(row[COL.KEBUTUHAN_AKI_2026]),
+    months,
+    totalTarget: parseNumber(row[COL.TOTAL_TARGET]),
+    totalRealisasi: parseNumber(row[COL.TOTAL_REALISASI]),
+    progressPersen: parseNumber(row[COL.PROGRESS_PERSEN]),
+    sisaAki: parseNumber(row[COL.SISA_AKI]),
+    keterangan: (row[COL.KETERANGAN] || "").trim(),
+  };
 }
 
 function showStatus(message, isError = true) {
@@ -79,86 +109,38 @@ function showStatus(message, isError = true) {
 }
 
 function setLastUpdated() {
-  const now = new Date();
   document.getElementById("lastUpdated").textContent =
-    "Terakhir diperbarui: " + now.toLocaleTimeString("id-ID");
+    "Terakhir diperbarui: " + new Date().toLocaleTimeString("id-ID");
 }
 
-function renderTable(rows) {
-  const tbody = document.getElementById("tableBody");
-  tbody.innerHTML = "";
+function renderCards(projects) {
+  const sum = (key) => projects.reduce((acc, p) => acc + p[key], 0);
+  const ai = sum("ai2026");
+  const aki = sum("kebutuhanAki2026");
+  const realisasi = sum("totalRealisasi");
+  const progress = aki > 0 ? (realisasi / aki) * 100 : 0;
+  const active = projects.filter((p) => p.totalRealisasi > 0).length;
 
-  if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="12" class="empty-row">Tidak ada data pada sheet.</td></tr>';
-    return;
-  }
-
-  rows.forEach((row) => {
-    const total = isTotalRow(row);
-    const progress = parseNumber(row.Progress_Persen);
-    const tr = document.createElement("tr");
-    if (total) tr.classList.add("total-row");
-
-    tr.innerHTML = `
-      <td>${row.No ?? ""}</td>
-      <td class="pekerjaan-cell">${row.Pekerjaan ?? ""}</td>
-      <td>${formatIDR(parseNumber(row.SKAI_AKI))}</td>
-      <td>${formatPercent(parseNumber(row.WF_Persen))}</td>
-      <td>${formatIDR(parseNumber(row.Bulan1_Target))}</td>
-      <td>${formatIDR(parseNumber(row.Bulan1_Realisasi))}</td>
-      <td>${formatIDR(parseNumber(row.Bulan2_Target))}</td>
-      <td>${formatIDR(parseNumber(row.Bulan2_Realisasi))}</td>
-      <td>${formatIDR(parseNumber(row.Bulan3_Target))}</td>
-      <td>${formatIDR(parseNumber(row.Bulan3_Realisasi))}</td>
-      <td>${formatIDR(parseNumber(row.Realisasi_Akumulatif))}</td>
-      <td>${formatIDR(parseNumber(row.Sisa_AKI))}</td>
-      <td>
-        <div class="progress-cell">
-          <div class="progress-track"><div class="progress-fill" style="width:${Math.min(progress, 100)}%"></div></div>
-          <span class="progress-label">${formatPercent(progress)}</span>
-        </div>
-      </td>
-    `;
-    tbody.appendChild(tr);
-  });
-
-  document.getElementById("thOct").textContent = CONFIG.MONTH_LABELS[0] || "Bulan 1";
-  document.getElementById("thNov").textContent = CONFIG.MONTH_LABELS[1] || "Bulan 2";
-  document.getElementById("thDec").textContent = CONFIG.MONTH_LABELS[2] || "Bulan 3";
-}
-
-function renderCards(rows) {
-  const totalRow = rows.find(isTotalRow);
-  const dataRows = rows.filter((r) => !isTotalRow(r));
-
-  const sum = (rows, key) => rows.reduce((acc, r) => acc + parseNumber(r[key]), 0);
-
-  const skai = totalRow ? parseNumber(totalRow.SKAI_AKI) : sum(dataRows, "SKAI_AKI");
-  const realisasi = totalRow ? parseNumber(totalRow.Realisasi_Akumulatif) : sum(dataRows, "Realisasi_Akumulatif");
-  const sisa = totalRow ? parseNumber(totalRow.Sisa_AKI) : sum(dataRows, "Sisa_AKI");
-  const progress = totalRow ? parseNumber(totalRow.Progress_Persen) : (skai > 0 ? (realisasi / skai) * 100 : 0);
-
-  document.getElementById("cardSkai").textContent = formatIDR(skai);
+  document.getElementById("cardAI").textContent = formatIDR(ai);
+  document.getElementById("cardAKI").textContent = formatIDR(aki);
   document.getElementById("cardRealisasi").textContent = formatIDR(realisasi);
-  document.getElementById("cardSisa").textContent = formatIDR(sisa);
   document.getElementById("cardProgress").textContent = formatPercent(progress);
+  document.getElementById("cardActive").textContent = `${active} / ${projects.length} proyek`;
 }
 
-function renderCharts(rows) {
-  const dataRows = rows.filter((r) => !isTotalRow(r));
+function renderMonthlyChart(projects) {
+  const planByMonth = MONTHS.map((_, i) => projects.reduce((acc, p) => acc + p.months[i].plan, 0));
+  const realByMonth = MONTHS.map((_, i) => projects.reduce((acc, p) => acc + p.months[i].real, 0));
 
-  const monthlyTarget = [1, 2, 3].map((i) => dataRows.reduce((acc, r) => acc + parseNumber(r[`Bulan${i}_Target`]), 0));
-  const monthlyRealisasi = [1, 2, 3].map((i) => dataRows.reduce((acc, r) => acc + parseNumber(r[`Bulan${i}_Realisasi`]), 0));
-
-  const monthlyCtx = document.getElementById("chartMonthly").getContext("2d");
+  const ctx = document.getElementById("chartMonthly").getContext("2d");
   if (monthlyChart) monthlyChart.destroy();
-  monthlyChart = new Chart(monthlyCtx, {
+  monthlyChart = new Chart(ctx, {
     type: "bar",
     data: {
-      labels: CONFIG.MONTH_LABELS,
+      labels: MONTHS,
       datasets: [
-        { label: "Target", data: monthlyTarget, backgroundColor: "#4f8cff" },
-        { label: "Realisasi", data: monthlyRealisasi, backgroundColor: "#6dd39a" },
+        { label: "Plan", data: planByMonth, backgroundColor: "#4f8cff" },
+        { label: "Realisasi", data: realByMonth, backgroundColor: "#6dd39a" },
       ],
     },
     options: {
@@ -166,41 +148,142 @@ function renderCharts(rows) {
       plugins: { legend: { labels: { color: "#e8ecf6" } } },
       scales: {
         x: { ticks: { color: "#9aa6c3" }, grid: { color: "#2a3757" } },
-        y: { ticks: { color: "#9aa6c3", callback: (v) => (v / 1e9).toFixed(0) + "M" }, grid: { color: "#2a3757" } },
+        y: {
+          ticks: { color: "#9aa6c3", callback: (v) => (v / 1e9).toFixed(1) + "M" },
+          grid: { color: "#2a3757" },
+        },
       },
     },
   });
+}
 
-  const progressCtx = document.getElementById("chartProgress").getContext("2d");
-  if (progressChart) progressChart.destroy();
-  progressChart = new Chart(progressCtx, {
+function renderTopSisaChart(projects) {
+  const top = [...projects]
+    .sort((a, b) => b.sisaAki - a.sisaAki)
+    .slice(0, 8)
+    .reverse();
+
+  const ctx = document.getElementById("chartTopSisa").getContext("2d");
+  if (topSisaChart) topSisaChart.destroy();
+  topSisaChart = new Chart(ctx, {
     type: "bar",
     data: {
-      labels: dataRows.map((r) => r.Pekerjaan),
-      datasets: [
-        {
-          label: "Progress (%)",
-          data: dataRows.map((r) => parseNumber(r.Progress_Persen)),
-          backgroundColor: "#f4b740",
-        },
-      ],
+      labels: top.map((p) => (p.namaProyek.length > 28 ? p.namaProyek.slice(0, 28) + "…" : p.namaProyek)),
+      datasets: [{ label: "Sisa AKI", data: top.map((p) => p.sisaAki), backgroundColor: "#f4b740" }],
     },
     options: {
       indexAxis: "y",
       responsive: true,
       plugins: { legend: { display: false } },
       scales: {
-        x: { min: 0, max: 100, ticks: { color: "#9aa6c3" }, grid: { color: "#2a3757" } },
-        y: { ticks: { color: "#e8ecf6" }, grid: { display: false } },
+        x: { ticks: { color: "#9aa6c3", callback: (v) => (v / 1e9).toFixed(1) + "M" }, grid: { color: "#2a3757" } },
+        y: { ticks: { color: "#e8ecf6", font: { size: 10 } }, grid: { display: false } },
       },
     },
   });
 }
 
+function buildDetailRow(p) {
+  const tr = document.createElement("tr");
+  tr.className = "detail-row";
+  tr.dataset.detailFor = p.idx;
+
+  const monthsHtml = p.months
+    .map(
+      (m) => `
+      <div class="detail-month">
+        <span class="m-label">${m.label}</span>
+        <span class="m-plan">P: ${(m.plan / 1e6).toFixed(0)}jt</span><br>
+        <span class="m-real">R: ${(m.real / 1e6).toFixed(0)}jt</span>
+      </div>`
+    )
+    .join("");
+
+  tr.innerHTML = `
+    <td colspan="8">
+      <div class="detail-panel">
+        <div class="detail-meta">
+          <div><b>PRK</b>${p.prk || "-"}</div>
+          <div><b>BPO UIP / Kinerja</b>${p.bpoUip} / ${p.bpoKinerja}</div>
+          <div><b>Uraian Pekerjaan</b>${p.uraianPekerjaan || "-"}</div>
+        </div>
+        <div class="detail-months">${monthsHtml}</div>
+      </div>
+    </td>
+  `;
+  return tr;
+}
+
+function renderTable(projects) {
+  const tbody = document.getElementById("tableBody");
+  tbody.innerHTML = "";
+  document.getElementById("resultCount").textContent = `${projects.length} proyek ditemukan`;
+
+  if (!projects.length) {
+    tbody.innerHTML = '<tr><td colspan="8" class="empty-row">Tidak ada proyek yang cocok dengan pencarian/filter.</td></tr>';
+    return;
+  }
+
+  projects.forEach((p) => {
+    const tr = document.createElement("tr");
+    tr.className = "project-row";
+    tr.dataset.idx = p.idx;
+    tr.innerHTML = `
+      <td class="expand-toggle">▸</td>
+      <td>${p.no}</td>
+      <td class="col-left">
+        <div class="project-name">
+          <span>${p.namaProyek}</span>
+          ${p.keterangan === "UM" ? '<span class="badge-um">UM</span>' : ""}
+        </div>
+      </td>
+      <td>${formatIDR(p.ai2026)}</td>
+      <td>${formatIDR(p.kebutuhanAki2026)}</td>
+      <td>${formatIDR(p.totalRealisasi)}</td>
+      <td>${formatIDR(p.sisaAki)}</td>
+      <td>
+        <div class="progress-cell">
+          <div class="progress-track"><div class="progress-fill" style="width:${Math.min(p.progressPersen, 100)}%"></div></div>
+          <span class="progress-label">${formatPercent(p.progressPersen)}</span>
+        </div>
+      </td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
+function getFilteredSortedProjects() {
+  const search = document.getElementById("searchInput").value.trim().toLowerCase();
+  const status = document.getElementById("statusFilter").value;
+  const sort = document.getElementById("sortSelect").value;
+
+  let result = allProjects.filter((p) => {
+    if (search) {
+      const haystack = `${p.namaProyek} ${p.prk} ${p.uraianPekerjaan}`.toLowerCase();
+      if (!haystack.includes(search)) return false;
+    }
+    if (status === "progress" && p.totalRealisasi <= 0) return false;
+    if (status === "none" && p.totalRealisasi > 0) return false;
+    if (status === "flagged" && p.keterangan !== "UM") return false;
+    return true;
+  });
+
+  if (sort === "sisa_desc") result = result.sort((a, b) => b.sisaAki - a.sisaAki);
+  else if (sort === "progress_desc") result = result.sort((a, b) => b.progressPersen - a.progressPersen);
+  else if (sort === "progress_asc") result = result.sort((a, b) => a.progressPersen - b.progressPersen);
+  else result = result.sort((a, b) => Number(a.no) - Number(b.no));
+
+  return result;
+}
+
+function applyFilters() {
+  renderTable(getFilteredSortedProjects());
+}
+
 function loadData() {
   if (!CONFIG.SHEET_CSV_URL || CONFIG.SHEET_CSV_URL === "PASTE_PUBLISHED_CSV_URL_HERE") {
     showStatus(
-      "Belum terhubung ke Google Sheets. Publish sheet kamu ke web sebagai CSV, lalu isi CONFIG.SHEET_CSV_URL di app.js."
+      "Belum terhubung ke Google Sheets. Copy config.example.js jadi config.js dan isi SHEET_CSV_URL (file ini di-gitignore, tidak akan ke-commit)."
     );
     return;
   }
@@ -213,7 +296,7 @@ function loadData() {
 
   Papa.parse(bustCacheUrl, {
     download: true,
-    header: true,
+    header: false,
     skipEmptyLines: true,
     complete: (results) => {
       refreshBtn.disabled = false;
@@ -224,23 +307,26 @@ function loadData() {
         return;
       }
 
-      const rows = results.data.filter((r) => (r.Pekerjaan || "").trim() !== "");
-      if (!rows.length) {
+      const dataRows = results.data.slice(1).filter((r) => (r[COL.NAMA_PROYEK] || "").trim() !== "");
+      if (!dataRows.length) {
         showStatus("Sheet berhasil diakses tapi tidak ada baris data.");
         return;
       }
 
+      allProjects = dataRows.map(rowToProject);
+
       showStatus("", false);
-      renderCards(rows);
-      renderTable(rows);
-      renderCharts(rows);
+      renderCards(allProjects);
+      renderMonthlyChart(allProjects);
+      renderTopSisaChart(allProjects);
+      applyFilters();
       setLastUpdated();
     },
     error: (err) => {
       refreshBtn.disabled = false;
       refreshBtn.textContent = "Refresh";
       showStatus(
-        "Gagal mengambil data dari Google Sheets. Pastikan sheet sudah di-publish ke web sebagai CSV dan URL di app.js benar. (" +
+        "Gagal mengambil data dari Google Sheets. Pastikan sheet sudah di-publish ke web sebagai CSV dan URL di config.js benar. (" +
           err.message +
           ")"
       );
@@ -249,7 +335,32 @@ function loadData() {
 }
 
 document.getElementById("refreshBtn").addEventListener("click", loadData);
+document.getElementById("searchInput").addEventListener("input", applyFilters);
+document.getElementById("statusFilter").addEventListener("change", applyFilters);
+document.getElementById("sortSelect").addEventListener("change", applyFilters);
+
+document.getElementById("tableBody").addEventListener("click", (e) => {
+  const row = e.target.closest("tr.project-row");
+  if (!row) return;
+  const idx = row.dataset.idx;
+  const existingDetail = document.querySelector(`tr.detail-row[data-detail-for="${idx}"]`);
+
+  if (existingDetail) {
+    existingDetail.remove();
+    row.querySelector(".expand-toggle").textContent = "▸";
+    return;
+  }
+
+  document.querySelectorAll("tr.detail-row").forEach((el) => el.remove());
+  document.querySelectorAll(".expand-toggle").forEach((el) => (el.textContent = "▸"));
+
+  const project = allProjects.find((p) => String(p.idx) === idx);
+  if (!project) return;
+  row.querySelector(".expand-toggle").textContent = "▾";
+  row.after(buildDetailRow(project));
+});
+
 document.getElementById("refreshIntervalLabel").textContent = CONFIG.REFRESH_INTERVAL_SECONDS;
 
 loadData();
-refreshTimer = setInterval(loadData, CONFIG.REFRESH_INTERVAL_SECONDS * 1000);
+setInterval(loadData, CONFIG.REFRESH_INTERVAL_SECONDS * 1000);

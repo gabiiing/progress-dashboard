@@ -1,0 +1,4 @@
+config.js
+local-data.csv
+*.local.csv
+.DS_Store
